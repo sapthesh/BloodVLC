@@ -1,0 +1,609 @@
+namespace bloodvlc
+
+// BloodVLC 0.1.0 — a VLC-inspired media player CLI in Blood, built by sapthesh.
+// This is NOT VLC: it does not decode video in pure Blood. Probing and
+// playback shell out to FFmpeg (ffprobe / ffplay), which must be installed.
+// The one piece of pure-Blood media parsing is the WAV header reader below.
+
+const VERSION: str = "0.1.0"
+
+pub fn saptheshv_version() -> str {
+    "bloodvlc 0.1.0 (Blood 0.0.28) - built by sapthesh"
+}
+
+pub fn usage() -> str {
+    "bloodvlc 0.1.0 - a VLC-inspired media player CLI in Blood, built by sapthesh\n\nUsage:\n  bloodvlc --version\n  bloodvlc probe <file> [--json]\n  bloodvlc info <file>\n  bloodvlc wav <file>\n  bloodvlc play <file> [--no-play]\n  bloodvlc playlist add <file>\n  bloodvlc playlist list\n  bloodvlc playlist play <n>\n\nPlayback and probing use FFmpeg (ffprobe / ffplay). This is not VLC and does not decode video in pure Blood.\n"
+}
+
+pub fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+pub fn say_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(path)?
+}
+
+pub fn basename(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    match parts.get_cloned(parts.len() - 1u64) {
+        .Some(b) => b,
+        .None => path,
+    }
+}
+
+// ---- ffprobe JSON ----
+
+@derive(std.Json, Eq, Show)
+pub struct ProbeStream {
+    pub index: i64,
+    pub codec_name: Option<str>,
+    pub codec_type: str,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub sample_rate: Option<str>,
+    pub channels: Option<i64>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProbeFormat {
+    pub filename: str,
+    pub duration: Option<str>,
+    pub format_name: Option<str>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProbeDoc {
+    pub streams: Vec<ProbeStream>,
+    pub format: ProbeFormat,
+}
+
+pub fn parse_probe(json: str) -> ProbeDoc fails { std.json.Bad } {
+    std.json.decode<ProbeDoc>(json)?
+}
+
+// ---- running helper programs ----
+
+pub fn run_checked(move cmd: std.sys.Command, prog: str) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return .Err("could not run $prog - is FFmpeg installed and on PATH?"),
+        std.sys.Nonzero { .. } => return .Err("$prog exited with a non-zero status"),
+    }
+    .Ok(out)
+}
+
+pub fn run_capture(prog: str, args: Vec<str>) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(prog)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    run_checked(move cmd, prog)
+}
+
+pub fn ffprobe_json(path: str) -> Result<str, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", path.clone()].to_vec()
+    match run_capture("ffprobe", args) {
+        .Ok(out) => .Ok(out.stdout),
+        .Err(m) => .Err(m),
+    }
+}
+
+pub fn saptheshv_probe_doc(path: str) -> Result<ProbeDoc, str> needs { std.sys.Process } {
+    let json = match ffprobe_json(path) {
+        .Ok(j) => j,
+        .Err(m) => return .Err(m),
+    }
+    let doc = try parse_probe(json)
+    match doc {
+        .Ok(d) => .Ok(d),
+        .Err(_) => .Err("could not parse ffprobe output as JSON"),
+    }
+}
+
+// ---- the player core ----
+
+@derive(Eq, Show)
+pub struct SaptheshvPlayer {
+    pub path: str,
+    pub title: str,
+    pub duration: Option<str>,
+}
+
+pub fn saptheshv_player_label(p: SaptheshvPlayer) -> str {
+    let dur: str = p.duration ?? "?"
+    "${p.title} (${dur}s) - ${p.path}"
+}
+
+pub fn saptheshv_probe(path: str, as_json: bool) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !file_exists(path)? {
+        say_err("bloodvlc: no such file: $path")
+        return 1
+    }
+    if as_json {
+        match ffprobe_json(path) {
+            .Ok(j) => {
+                say(j)?
+                return 0
+            },
+            .Err(m) => {
+                say_err("bloodvlc: $m")
+                return 1
+            },
+        }
+    }
+    let doc = match saptheshv_probe_doc(path) {
+        .Ok(d) => d,
+        .Err(m) => {
+            say_err("bloodvlc: $m")
+            return 1
+        },
+    }
+    say("file: ${doc.format.filename}")?
+    say("format: ${doc.format.format_name ?? "?"}  duration: ${doc.format.duration ?? "?"}s")?
+    for s in doc.streams {
+        let codec: str = s.codec_name ?? "?"
+        if s.codec_type == "video" {
+            let w: str = match s.width {
+                .Some(v) => std.text.show(v),
+                .None => "?",
+            }
+            let h: str = match s.height {
+                .Some(v) => std.text.show(v),
+                .None => "?",
+            }
+            say("stream ${std.text.show(s.index)}: video $codec ${w}x${h}")?
+        } else if s.codec_type == "audio" {
+            let ch: str = match s.channels {
+                .Some(v) => std.text.show(v),
+                .None => "?",
+            }
+            say("stream ${std.text.show(s.index)}: audio $codec ${s.sample_rate ?? "?"} Hz, $ch channels")?
+        } else {
+            say("stream ${std.text.show(s.index)}: ${s.codec_type} $codec")?
+        }
+    }
+    0
+}
+
+pub fn info(path: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !file_exists(path)? {
+        say_err("bloodvlc: no such file: $path")
+        return 1
+    }
+    let doc = match saptheshv_probe_doc(path) {
+        .Ok(d) => d,
+        .Err(m) => {
+            say_err("bloodvlc: $m")
+            return 1
+        },
+    }
+    let parts: Vec<str> = Vec.new()
+    for s in doc.streams {
+        let codec: str = s.codec_name ?? "?"
+        if s.codec_type == "video" {
+            let w: str = match s.width {
+                .Some(v) => std.text.show(v),
+                .None => "?",
+            }
+            let h: str = match s.height {
+                .Some(v) => std.text.show(v),
+                .None => "?",
+            }
+            parts.push("video $codec ${w}x${h}")
+        } else if s.codec_type == "audio" {
+            parts.push("audio $codec")
+        } else {
+            parts.push("${s.codec_type} $codec")
+        }
+    }
+    let summary: str = std.text.join(parts, ", ")
+    say("${doc.format.filename}: ${doc.format.format_name ?? "?"} (${doc.format.duration ?? "?"}s) - $summary")?
+    0
+}
+
+pub fn saptheshv_play(path: str, dry: bool) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !file_exists(path)? {
+        say_err("bloodvlc: no such file: $path")
+        return 1
+    }
+    let player: SaptheshvPlayer = match saptheshv_probe_doc(path) {
+        .Ok(d) => SaptheshvPlayer { path: path.clone(), title: basename(path), duration: d.format.duration },
+        .Err(m) => {
+            say_err("bloodvlc: cannot play: $m")
+            return 1
+        },
+    }
+    let label: str = saptheshv_player_label(player)
+    if dry {
+        say("would run: ffplay -autoexit \"$path\"  ($label)")?
+        return 0
+    }
+    say("playing: $label")?
+    let cmd: std.sys.Command = std.sys.command("ffplay")
+    std.sys.arg(mut cmd, "-autoexit")
+    std.sys.arg(mut cmd, "-v")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, path)
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    let out = match run_checked(move cmd, "ffplay") {
+        .Ok(o) => o,
+        .Err(m) => {
+            say_err("bloodvlc: $m")
+            return 1
+        },
+    }
+    match out.status {
+        .Code(0) => 0,
+        _ => {
+            say_err("bloodvlc: ffplay exited with status ${std.text.show(out.status)}")
+            1
+        },
+    }
+}
+
+// ---- native WAV header parsing (pure Blood, no ffprobe) ----
+
+@derive(Copy, Show)
+pub struct WavInfo {
+    pub channels: u64,
+    pub sample_rate: u64,
+    pub bits: u64,
+    pub data_bytes: u64,
+    pub duration_secs: f64,
+}
+
+pub fn le_u16(b: Vec<u8>, at: u64) -> u64 {
+    b[at].to_u64() + b[at + 1u64].to_u64() * 256u64
+}
+
+pub fn le_u32(b: Vec<u8>, at: u64) -> u64 {
+    b[at].to_u64() + b[at + 1u64].to_u64() * 256u64 + b[at + 2u64].to_u64() * 65536u64 + b[at + 3u64].to_u64() * 16777216u64
+}
+
+pub fn wav_parse(b: Vec<u8>) -> Option<WavInfo> {
+    if b.len() < 44u64 {
+        return .None
+    }
+    if !(b[0] == 82u8 && b[1] == 73u8 && b[2] == 70u8 && b[3] == 70u8) {
+        return .None
+    }
+    if !(b[8] == 87u8 && b[9] == 65u8 && b[10] == 86u8 && b[11] == 69u8) {
+        return .None
+    }
+    let channels: u64 = le_u16(b, 22u64)
+    let sample_rate: u64 = le_u32(b, 24u64)
+    let byte_rate: u64 = le_u32(b, 28u64)
+    let bits: u64 = le_u16(b, 34u64)
+    // Walk the chunks from offset 12: real WAV files often carry extra
+    // chunks (ffmpeg writes a LIST chunk) between "fmt " and "data".
+    // Chunks are padded to even sizes.
+    let data_bytes: u64 = loop (pos: u64 = 12u64, found: u64 = 0u64) {
+        if pos + 8u64 > b.len() {
+            break found
+        }
+        if b[pos] == 100u8 && b[pos + 1u64] == 97u8 && b[pos + 2u64] == 116u8 && b[pos + 3u64] == 97u8 {
+            break le_u32(b, pos + 4u64)
+        }
+        let size: u64 = le_u32(b, pos + 4u64)
+        continue(pos + 8u64 + size + size % 2u64, found)
+    }
+    if byte_rate == 0u64 || data_bytes == 0u64 {
+        return .None
+    }
+    let duration_secs: f64 = data_bytes.to_f64() / byte_rate.to_f64()
+    .Some(WavInfo { channels, sample_rate, bits, data_bytes, duration_secs })
+}
+
+pub fn wav_info(path: str) -> Option<WavInfo> needs { std.sys.Fs } {
+    let bytes = try std.sys.Fs.read(path)
+    let .Ok(b) = bytes else {
+        return .None
+    }
+    wav_parse(b)
+}
+
+pub fn wav_cmd(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !file_exists(path)? {
+        say_err("bloodvlc: no such file: $path")
+        return 1
+    }
+    let w = match wav_info(path) {
+        .Some(v) => v,
+        .None => {
+            say_err("bloodvlc: could not parse WAV header: $path")
+            return 1
+        },
+    }
+    say("file: $path")?
+    say("channels: ${std.text.show(w.channels)}  sample rate: ${std.text.show(w.sample_rate)} Hz  bits: ${std.text.show(w.bits)}")?
+    say("duration: ${std.text.show(w.duration_secs)}s  data: ${std.text.show(w.data_bytes)} bytes")?
+    0
+}
+
+// ---- playlist (SQLite, same pattern as Shorty) ----
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct SaptheshvPlaylistItem {
+    pub id: i64,
+    pub path: str,
+    pub title: str,
+    pub duration: str,
+    pub added: i64,
+}
+
+pub fn init_playlist() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS playlist(id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL, title TEXT NOT NULL, duration TEXT NOT NULL DEFAULT '', added INTEGER NOT NULL)")?
+}
+
+pub fn playlist_insert(path: str, title: str, duration: str, added: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO playlist(path, title, duration, added) VALUES($path, $title, $duration, $added)".exec()?
+    sql"SELECT last_insert_rowid()".scalar<i64>()?
+}
+
+pub fn playlist_rows() -> Vec<SaptheshvPlaylistItem> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, path, title, duration, added FROM playlist ORDER BY id".query_as<SaptheshvPlaylistItem>()?
+}
+
+pub fn playlist_find(n: i64) -> Option<SaptheshvPlaylistItem> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, path, title, duration, added FROM playlist WHERE id = $n".query_opt<SaptheshvPlaylistItem>()?
+}
+
+pub fn saptheshv_playlist_add(path: str) -> u8 needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, sql.Error } {
+    if !file_exists(path)? {
+        say_err("bloodvlc: no such file: $path")
+        return 1
+    }
+    init_playlist()?
+    let title: str = basename(path)
+    let dur: str = match saptheshv_probe_doc(path) {
+        .Ok(d) => d.format.duration ?? "",
+        .Err(_) => "",
+    }
+    let added: i64 = std.sys.Clock.wall().ns / 1000000000
+    let id: i64 = playlist_insert(path, title, dur, added)?
+    say("added #${std.text.show(id)}: $title")?
+    0
+}
+
+pub fn saptheshv_playlist_list() -> u8 needs { sql.Db, std.sys.Stdio } fails { std.sys.IoError, sql.Error } {
+    init_playlist()?
+    let items: Vec<SaptheshvPlaylistItem> = playlist_rows()?
+    if items.is_empty() {
+        say("playlist is empty")?
+        return 0
+    }
+    for it in items {
+        let dur: str = if it.duration.len() == 0u64 { "?" } else { it.duration.clone() }
+        say("#${std.text.show(it.id)} ${it.title} - ${it.path} (${dur}s)")?
+    }
+    0
+}
+
+pub fn saptheshv_playlist_play(n: i64) -> u8 needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, sql.Error } {
+    init_playlist()?
+    let found: Option<SaptheshvPlaylistItem> = playlist_find(n)?
+    let .Some(it) = found else {
+        say_err("bloodvlc: no playlist item #${std.text.show(n)}")
+        return 1
+    }
+    saptheshv_play(it.path, false)?
+}
+
+// ---- argument routing (pure, so tests can cover it) ----
+
+@derive(Eq, Show)
+pub enum Route {
+    Version,
+    Help,
+    Probe { path: str, json: bool },
+    Info { path: str },
+    Wav { path: str },
+    Play { path: str, dry: bool },
+    PlaylistAdd { path: str },
+    PlaylistList,
+    PlaylistPlay { n: i64 },
+    Bad { msg: str },
+}
+
+pub fn route(args: Vec<str>) -> Route {
+    let first: Option<str> = args.get_cloned(0)
+    let .Some(cmd) = first else {
+        return .Bad { msg: "no command given - see bloodvlc --help" }
+    }
+    if cmd == "--version" || cmd == "version" {
+        return .Version
+    }
+    if cmd == "--help" || cmd == "help" {
+        return .Help
+    }
+    if cmd == "probe" || cmd == "info" || cmd == "wav" || cmd == "play" {
+        let path: Option<str> = args.get_cloned(1)
+        let .Some(p) = path else {
+            return .Bad { msg: "$cmd needs a file - see bloodvlc --help" }
+        }
+        if cmd == "probe" {
+            return .Probe { path: p, json: args.contains("--json") }
+        }
+        if cmd == "info" {
+            return .Info { path: p }
+        }
+        if cmd == "wav" {
+            return .Wav { path: p }
+        }
+        return .Play { path: p, dry: args.contains("--no-play") }
+    }
+    if cmd == "playlist" {
+        let sub: Option<str> = args.get_cloned(1)
+        let .Some(s) = sub else {
+            return .Bad { msg: "playlist needs a subcommand: add, list, play" }
+        }
+        if s == "list" {
+            return .PlaylistList
+        }
+        if s == "add" {
+            let path: Option<str> = args.get_cloned(2)
+            let .Some(p) = path else {
+                return .Bad { msg: "playlist add needs a file" }
+            }
+            return .PlaylistAdd { path: p }
+        }
+        if s == "play" {
+            let n_text: Option<str> = args.get_cloned(2)
+            let .Some(t) = n_text else {
+                return .Bad { msg: "playlist play needs a number" }
+            }
+            let n: i64 = std.num.parse_i64(t) ?? -1
+            if n < 1 {
+                return .Bad { msg: "playlist play needs a number, got: $t" }
+            }
+            return .PlaylistPlay { n }
+        }
+        return .Bad { msg: "unknown playlist subcommand: $s" }
+    }
+    .Bad { msg: "unknown command: $cmd - see bloodvlc --help" }
+}
+
+pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sql.Db, std.sys.Stdio } fails { std.sys.IoError, sql.Error } {
+    match route(args) {
+        .Version => {
+            say(saptheshv_version())?
+            0
+        },
+        .Help => {
+            say(usage())?
+            0
+        },
+        .Probe { path, json } => saptheshv_probe(path, json)?,
+        .Info { path } => info(path)?,
+        .Wav { path } => wav_cmd(path)?,
+        .Play { path, dry } => saptheshv_play(path, dry)?,
+        .PlaylistAdd { path } => saptheshv_playlist_add(path)?,
+        .PlaylistList => saptheshv_playlist_list()?,
+        .PlaylistPlay { n } => saptheshv_playlist_play(n)?,
+        .Bad { msg } => {
+            say_err("bloodvlc: $msg")
+            say_err(usage())
+            2
+        },
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, sql.Error } {
+    provide { std.sys.Host, sql.sqlite.Open("bloodvlc.db", .{}) } {
+        let args: Vec<str> = std.os.args()
+        dispatch(args)?
+    }
+}
+
+test "saptheshv_version names the version and the builder" {
+    assert saptheshv_version().contains("0.1.0")
+    assert saptheshv_version().contains("sapthesh")
+}
+
+test "probe JSON parses a realistic ffprobe document" {
+    let doc: ProbeDoc = parse_probe("{\"streams\": [{\"index\": 0, \"codec_name\": \"h264\", \"codec_type\": \"video\", \"codec_long_name\": \"H.264\", \"width\": 320, \"height\": 240, \"avg_frame_rate\": \"30/1\", \"disposition\": {}}, {\"index\": 1, \"codec_name\": \"aac\", \"codec_type\": \"audio\", \"sample_rate\": \"44100\", \"channels\": 2}], \"format\": {\"filename\": \"test.mp4\", \"nb_streams\": 2, \"format_name\": \"mov,mp4,m4a,3gp,3g2,mj2\", \"duration\": \"1.000000\", \"size\": \"12345\", \"tags\": {}}, \"chapters\": [], \"programs\": []}")?
+    assert doc.streams.len() == 2
+    assert doc.format.duration == .Some("1.000000")
+    let first: ProbeStream = doc.streams.get_cloned(0) ?? ProbeStream { index: -1, codec_name: .None, codec_type: "", width: .None, height: .None, sample_rate: .None, channels: .None }
+    assert first.codec_name == .Some("h264")
+    assert first.width == .Some(320)
+    assert first.height == .Some(240)
+    let second: ProbeStream = doc.streams.get_cloned(1) ?? ProbeStream { index: -1, codec_name: .None, codec_type: "", width: .None, height: .None, sample_rate: .None, channels: .None }
+    assert second.codec_type == "audio"
+    assert second.sample_rate == .Some("44100")
+    assert second.channels == .Some(2)
+}
+
+test "probe JSON rejects bad input" {
+    let bad = try parse_probe("not json")
+    assert bad.is_err()
+    let empty = try parse_probe("{}")
+    assert empty.is_err()
+}
+
+test "route parses commands and flags" {
+    assert route(["version"].to_vec()) == .Version
+    assert route(["--version"].to_vec()) == .Version
+    assert route(["help"].to_vec()) == .Help
+    assert route(["probe", "x.mp4", "--json"].to_vec()) == .Probe { path: "x.mp4", json: true }
+    assert route(["probe", "x.mp4"].to_vec()) == .Probe { path: "x.mp4", json: false }
+    assert route(["play", "x.mp4", "--no-play"].to_vec()) == .Play { path: "x.mp4", dry: true }
+    assert route(["playlist", "list"].to_vec()) == .PlaylistList
+    assert route(["playlist", "play", "3"].to_vec()) == .PlaylistPlay { n: 3 }
+    let no_args: Vec<str> = Vec.new()
+    assert route(no_args) is .Bad { .. }
+    assert route(["play"].to_vec()) is .Bad { .. }
+    assert route(["playlist", "play", "abc"].to_vec()) is .Bad { .. }
+    assert route(["bogus"].to_vec()) is .Bad { .. }
+}
+
+test "basename takes the last path segment" {
+    assert basename("/a/b/c.mp4") == "c.mp4"
+    assert basename("c.mp4") == "c.mp4"
+}
+
+test "saptheshv player label shows title and duration" {
+    let p: SaptheshvPlayer = SaptheshvPlayer { path: "/tmp/x.mp4", title: "x.mp4", duration: .Some("5.000000") }
+    assert saptheshv_player_label(p).contains("x.mp4")
+    assert saptheshv_player_label(p).contains("5.000000")
+    let q: SaptheshvPlayer = SaptheshvPlayer { path: "/tmp/y.mp4", title: "y.mp4", duration: .None }
+    assert saptheshv_player_label(q).contains("?")
+}
+
+test "wav header parses" {
+    let raw: Vec<u8> = [82u8, 73u8, 70u8, 70u8, 84u8, 177u8, 2u8, 0u8, 87u8, 65u8, 86u8, 69u8, 102u8, 109u8, 116u8, 32u8, 16u8, 0u8, 0u8, 0u8, 1u8, 0u8, 2u8, 0u8, 68u8, 172u8, 0u8, 0u8, 16u8, 177u8, 2u8, 0u8, 4u8, 0u8, 16u8, 0u8, 100u8, 97u8, 116u8, 97u8, 16u8, 177u8, 2u8, 0u8].to_vec()
+    let w = match wav_parse(raw) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            WavInfo { channels: 0, sample_rate: 0, bits: 0, data_bytes: 0, duration_secs: 0.0 }
+        },
+    }
+    assert w.channels == 2
+    assert w.sample_rate == 44100
+    assert w.bits == 16
+    assert w.data_bytes == 176400
+    assert w.duration_secs == 1.0
+    assert wav_parse([1u8, 2u8, 3u8].to_vec()) is .None
+    // Same header, but with a LIST chunk between "fmt " and "data", as
+    // ffmpeg writes: the parser must walk chunks, not assume data at 36.
+    let listed: Vec<u8> = [82u8, 73u8, 70u8, 70u8, 84u8, 177u8, 2u8, 0u8, 87u8, 65u8, 86u8, 69u8, 102u8, 109u8, 116u8, 32u8, 16u8, 0u8, 0u8, 0u8, 1u8, 0u8, 2u8, 0u8, 68u8, 172u8, 0u8, 0u8, 16u8, 177u8, 2u8, 0u8, 4u8, 0u8, 16u8, 0u8, 76u8, 73u8, 83u8, 84u8, 26u8, 0u8, 0u8, 0u8, 73u8, 78u8, 70u8, 79u8, 73u8, 83u8, 70u8, 84u8, 14u8, 0u8, 0u8, 0u8, 76u8, 97u8, 118u8, 102u8, 54u8, 51u8, 46u8, 49u8, 54u8, 46u8, 49u8, 48u8, 48u8, 0u8, 100u8, 97u8, 116u8, 97u8, 16u8, 177u8, 2u8, 0u8].to_vec()
+    let w2 = match wav_parse(listed) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            WavInfo { channels: 0, sample_rate: 0, bits: 0, data_bytes: 0, duration_secs: 0.0 }
+        },
+    }
+    assert w2.channels == 2
+    assert w2.sample_rate == 44100
+    assert w2.data_bytes == 176400
+    assert w2.duration_secs == 1.0
+    assert wav_parse([82u8, 73u8, 70u8, 70u8, 0u8, 0u8, 0u8, 0u8, 87u8, 65u8, 86u8, 69u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8].to_vec()) is .None
+}
+
+test "saptheshv playlist round-trips in memory sqlite" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_playlist()?
+        let id1: i64 = playlist_insert("/tmp/a.mp4", "a.mp4", "1.000000", 1700000000)?
+        let id2: i64 = playlist_insert("/tmp/b.mp4", "b.mp4", "", 1700000001)?
+        assert id1 == 1
+        assert id2 == 2
+        let rows: Vec<SaptheshvPlaylistItem> = playlist_rows()?
+        assert rows.len() == 2
+        let first: SaptheshvPlaylistItem = rows.get_cloned(0) ?? SaptheshvPlaylistItem { id: -1, path: "", title: "", duration: "", added: 0 }
+        assert first.title == "a.mp4"
+        assert first.duration == "1.000000"
+        let found = playlist_find(2)?
+        let .Some(item) = found else {
+            assert false
+            SaptheshvPlaylistItem { id: -1, path: "", title: "", duration: "", added: 0 }
+        }
+        assert item.title == "b.mp4"
+        assert playlist_find(99)? is .None
+    }
+}
