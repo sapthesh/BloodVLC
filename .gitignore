@@ -1,0 +1,5 @@
+bloodvlc
+bloodvlc-linux-*
+bloodvlc.db
+*.db
+.DS_Store
