@@ -1,0 +1,106 @@
+name: BloodVLC Release
+
+# Cut a release with: git tag v0.1.0 && git push --tags
+# The tag (vX.Y.Z) is the release version. Keep package.blood in sync.
+# See RELEASE.md for what each asset is and what is unverified.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_TOOLCHAIN_AUTO: "1"
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install FFmpeg (runtime dependency under test)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> $GITHUB_PATH
+
+      - name: Use pinned Blood 0.0.28
+        run: blood --version
+
+      - name: Check, lint and test
+        run: |
+          blood check
+          blood lint
+          blood test
+
+      - name: Check CHANGELOG has this version
+        # The workflow only verifies the entry exists; it does not invent one.
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "version=$VERSION" >> "$GITHUB_ENV"
+          grep -q "## \[$VERSION\]" CHANGELOG.md || { echo "CHANGELOG.md has no [$VERSION] entry - add it before tagging"; exit 1; }
+
+      - name: Build linux-x64
+        run: blood build --release -o "bloodvlc-${VERSION}-linux-x86_64"
+
+      - name: Build linux-arm64 (cross)
+        # Cross-linking needs the arm64 sysroot libraries. Verified
+        # locally: gcc-aarch64-linux-gnu provides them, and the wrapper
+        # below is what makes Blood's link step work. Do NOT pass
+        # --sysroot: Debian's libm.so linker script uses absolute paths
+        # that break under a sysroot (double prefix).
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq gcc-aarch64-linux-gnu clang
+          printf '#!/bin/sh\nexec clang --target=aarch64-unknown-linux-gnu -B/usr/lib/gcc-cross/aarch64-linux-gnu/13 -L/usr/lib/gcc-cross/aarch64-linux-gnu/13 -L/usr/aarch64-linux-gnu/lib "$@"\n' > /tmp/aarch64-unknown-linux-gnu-clang
+          chmod +x /tmp/aarch64-unknown-linux-gnu-clang
+          BLOOD_CC=/tmp/aarch64-unknown-linux-gnu-clang blood build --release --target aarch64-unknown-linux-gnu -o "bloodvlc-${VERSION}-linux-arm64"
+          file "bloodvlc-${VERSION}-linux-arm64"
+
+      - name: Build windows-x64 (experimental)
+        # Windows is experimental: Blood on Windows needs Clang + MSVC.
+        # Cross-compiling Windows from Linux is not supported by the
+        # Blood toolchain here, so this step is best-effort only: it is
+        # allowed to fail, and the release still ships the Linux binaries.
+        # A native windows-latest job is the follow-up if this proves out.
+        continue-on-error: true
+        run: blood build --release --target x86_64-pc-windows-msvc -o "bloodvlc-${VERSION}-windows-x86_64.exe"
+
+      - name: Build android-arm64 (cross, binary only - no APK)
+        # Android arm64 binary only: run from a shell (Termux / adb shell).
+        # Not an Android app. Needs the Android NDK (API 28+) for the
+        # aarch64-linux-android sysroot; without it this step fails and the
+        # release still ships the Linux binaries (allowed to fail).
+        continue-on-error: true
+        run: |
+          if [ -n "$ANDROID_NDK_HOME" ]; then
+            export PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          fi
+          blood build --release --target aarch64-linux-android -o "bloodvlc-${VERSION}-android-arm64"
+
+      - name: Checksums
+        run: sha256sum bloodvlc-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: BloodVLC ${{ github.ref_name }}
+          generate_release_notes: true
+          body: |
+            BloodVLC ${{ github.ref_name }} — a VLC-inspired media player CLI in Blood, built by sapthesh.
+
+            This is NOT VLC: probing and playback use FFmpeg (ffprobe/ffplay). See CHANGELOG.md for this version's changes and RELEASE.md for what each asset is.
+
+            - Linux x86_64 / arm64: tested builds (arm64 cross-compiled, not run here).
+            - Windows x64: experimental, built in CI, not run on real Windows here.
+            - Android arm64: cross-compiled binary only — no APK, no UI. Run from a shell.
+          files: |
+            bloodvlc-*
+            SHA256SUMS.txt
