@@ -1,0 +1,14 @@
+Package {
+    name: "bloodvlc"
+    version: "0.1.0"
+    toolchain: "0.0.28"
+    entry: "bloodvlc.main"
+    windows: Windows { product: "BloodVLC", description: "BloodVLC - a VLC-inspired media player CLI in Blood", company: "sapthesh", copyright: "Copyright (c) 2026 sapthesh, MIT License" }
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}
