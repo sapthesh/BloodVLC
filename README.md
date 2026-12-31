@@ -1,3 +1,5 @@
+![BloodVLC — VLC-inspired media player](assets/header.webp)
+
 # BloodVLC
 
 <a href="https://hits.sh/github.com/sapthesh/BloodVLC/"><img alt="Hits" src="https://hits.sh/github.com/sapthesh/BloodVLC.svg?view=today-total&color=fe7d37"/></a>
