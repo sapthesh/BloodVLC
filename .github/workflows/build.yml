@@ -1,0 +1,55 @@
+name: BloodVLC CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  BLOOD_TOOLCHAIN_AUTO: "1"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install FFmpeg (runtime dependency under test)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> $GITHUB_PATH
+
+      - name: Use pinned Blood 0.0.28
+        # package.blood pins toolchain: "0.0.28"; with
+        # BLOOD_TOOLCHAIN_AUTO=1 the launcher switches to it.
+        run: blood --version
+
+      - name: Check, lint and test
+        run: |
+          blood check
+          blood lint
+          blood test
+
+      - name: Build release binary (linux-x64)
+        run: blood build --release -o bloodvlc-linux-x86_64
+
+      - name: Smoke test the binary
+        run: |
+          ./bloodvlc-linux-x86_64 --version
+          ffmpeg -f lavfi -i "sine=frequency=440:duration=1" -y /tmp/bloodvlc-test.wav
+          ffmpeg -f lavfi -i "testsrc=duration=1:size=320x240:rate=30" -y /tmp/bloodvlc-test.mp4
+          ./bloodvlc-linux-x86_64 wav /tmp/bloodvlc-test.wav
+          ./bloodvlc-linux-x86_64 probe /tmp/bloodvlc-test.mp4
+          ./bloodvlc-linux-x86_64 play /tmp/bloodvlc-test.mp4 --no-play
+          ./bloodvlc-linux-x86_64 playlist add /tmp/bloodvlc-test.mp4
+          ./bloodvlc-linux-x86_64 playlist list
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodvlc-linux-x86_64
+          path: bloodvlc-linux-x86_64
+          if-no-files-found: error
